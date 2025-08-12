@@ -1,0 +1,1028 @@
+import { GoogleGenAI } from "@google/genai";
+
+// Enhanced type definitions
+interface GameState {
+    timer: number;
+    timerInterval: number | null;
+    currentScreen: number;
+    inventory: InventoryItem[];
+    selectedInventoryItem: InventoryItem | null;
+    puzzlesSolved: PuzzleStatus;
+    counselingDone: boolean;
+    gameStartTime: number;
+    hintsUsed: number;
+}
+
+interface InventoryItem {
+    id: string;
+    name: string;
+    description?: string;
+}
+
+interface PuzzleStatus {
+    timetable: boolean;
+    cabinet: boolean;
+    document: boolean;
+}
+
+interface Subject {
+    id: string;
+    name: string;
+    correct: boolean;
+    difficulty?: 'easy' | 'medium' | 'hard';
+}
+
+// Enhanced error handling class
+class GameError extends Error {
+    constructor(message: string, public code: string) {
+        super(message);
+        this.name = 'GameError';
+    }
+}
+
+// The API key is injected from the environment.
+const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
+
+// --- Enhanced Game State ---
+const state: GameState = {
+    timer: 900, // 15 minutes
+    timerInterval: null,
+    currentScreen: 0,
+    inventory: [],
+    selectedInventoryItem: null,
+    puzzlesSolved: {
+        timetable: false,
+        cabinet: false,
+        document: false,
+    },
+    counselingDone: false,
+    gameStartTime: 0,
+    hintsUsed: 0,
+};
+
+// --- Enhanced DOM Elements with null checks ---
+const getElement = <T extends HTMLElement>(id: string): T => {
+    const element = document.getElementById(id) as T;
+    if (!element) {
+        throw new GameError(`Element with id '${id}' not found`, 'DOM_ERROR');
+    }
+    return element;
+};
+
+const screens = document.querySelectorAll('.screen');
+const timerEl = getElement<HTMLElement>('timer');
+const inventoryEl = getElement<HTMLElement>('inventory');
+const messageBox = getElement<HTMLElement>('message-box');
+const messageText = getElement<HTMLElement>('message-text');
+
+// --- Enhanced Puzzle 1 (Timetable) Elements ---
+const puzzleDesk = getElement<HTMLElement>('puzzle-desk');
+const timetableModal = getElement<HTMLElement>('modal-timetable');
+const closeTimetableModalBtn = getElement<HTMLElement>('close-timetable-modal');
+const subjectListEl = getElement<HTMLElement>('subject-list');
+const submitTimetableBtn = getElement<HTMLButtonElement>('submit-timetable');
+
+// Enhanced subjects with difficulty levels
+const subjects: Subject[] = [
+    { id: 'subj1', name: '문학', correct: false, difficulty: 'easy' },
+    { id: 'subj2', name: '화법과 언어', correct: false, difficulty: 'easy' },
+    { id: 'subj3', name: '미적분Ⅰ', correct: true, difficulty: 'hard' },
+    { id: 'subj4', name: '확률과 통계', correct: true, difficulty: 'medium' },
+    { id: 'subj5', name: '경제', correct: false, difficulty: 'medium' },
+    { id: 'subj6', name: '물리학Ⅱ', correct: false, difficulty: 'hard' },
+    { id: 'subj7', name: '기하', correct: true, difficulty: 'hard' },
+    { id: 'subj8', name: '사회문제 탐구', correct: false, difficulty: 'easy' },
+    { id: 'subj9', name: '인공지능 기초', correct: false, difficulty: 'medium' }
+];
+
+let selectedSubjects: string[] = [];
+let selectedSubjectNames: string[] = [];
+
+// Enhanced game analytics
+const analytics = {
+    puzzleAttempts: {
+        timetable: 0,
+        cabinet: 0,
+        document: 0,
+        door: 0
+    },
+    timeSpentOnPuzzles: {
+        timetable: 0,
+        cabinet: 0,
+        document: 0,
+        door: 0
+    }
+};
+
+// --- Enhanced Game Logic Functions ---
+
+function initGame(): void {
+    try {
+        // Reset state
+        state.timer = 900;
+        state.currentScreen = 0;
+        state.inventory = [];
+        state.selectedInventoryItem = null;
+        state.puzzlesSolved = { timetable: false, cabinet: false, document: false };
+        state.counselingDone = false;
+        state.gameStartTime = Date.now();
+        state.hintsUsed = 0;
+        
+        // Reset UI
+        if (state.timerInterval) clearInterval(state.timerInterval);
+        state.timerInterval = null;
+        updateTimer();
+        updateInventory();
+        closeAllModals();
+        changeScreen(0);
+        
+        // Reset puzzles
+        initTimetablePuzzle();
+        initCabinetPuzzle();
+        initDocumentPuzzle();
+        initDoorPuzzle();
+        initCounselingPuzzle();
+
+        // Enhanced image handling with retry mechanism
+        handleImageFallbacks();
+        
+        console.log('Game initialized successfully');
+    } catch (error) {
+        console.error('Error initializing game:', error);
+        showMessage('게임 초기화 중 오류가 발생했습니다.', 3000);
+    }
+}
+
+function handleImageFallbacks(): void {
+    document.querySelectorAll('.puzzle-object').forEach(el => {
+        const element = el as HTMLElement;
+        const bgImg = element.style.backgroundImage;
+        if (bgImg && bgImg.includes('placehold.co')) {
+            const url = bgImg.slice(5, -2);
+            const img = new Image();
+            img.src = url;
+            img.onerror = () => {
+                element.style.backgroundImage = `url('https://placehold.co/600x400/cccccc/ffffff?text=Image+Error')`;
+            };
+        }
+    });
+}
+
+function startGame(): void {
+    state.gameStartTime = Date.now();
+    changeScreen(1);
+    startTimer();
+    showMessage('입시 탈출 게임이 시작되었습니다! 15분 안에 모든 퍼즐을 풀어보세요.', 3000);
+}
+
+function startTimer(): void {
+    if (state.timerInterval) clearInterval(state.timerInterval);
+    state.timerInterval = setInterval(() => {
+        state.timer--;
+        updateTimer();
+        if (state.timer <= 0) {
+            clearInterval(state.timerInterval!);
+            gameOver("시간 초과! 입시의 벽은 높았습니다...");
+        }
+    }, 1000) as unknown as number;
+}
+
+function updateTimer(): void {
+    const minutes = Math.floor(state.timer / 60).toString().padStart(2, '0');
+    const seconds = (state.timer % 60).toString().padStart(2, '0');
+    timerEl.textContent = `${minutes}:${seconds}`;
+    
+    // Enhanced timer styling
+    timerEl.classList.remove('text-red-500', 'text-yellow-500', 'animate-pulse');
+    if (state.timer <= 60) {
+        timerEl.classList.add('text-red-500', 'animate-pulse');
+    } else if (state.timer <= 300) {
+        timerEl.classList.add('text-yellow-500');
+    }
+}
+
+function changeScreen(screenIndex: number): void {
+    if (screenIndex < 0 || screenIndex >= screens.length) {
+        throw new GameError(`Invalid screen index: ${screenIndex}`, 'SCREEN_ERROR');
+    }
+    
+    state.currentScreen = screenIndex;
+    screens.forEach((screen, index) => {
+        if (index === screenIndex) {
+            screen.classList.add('active');
+        } else {
+            screen.classList.remove('active');
+        }
+    });
+}
+
+// Enhanced message system with types
+function showMessage(text: string, duration = 3000, type: 'info' | 'success' | 'error' = 'info'): void {
+    messageText.textContent = text;
+    messageBox.classList.remove('hidden');
+    messageBox.classList.add('message-box');
+    
+    // Add message type styling
+    messageBox.classList.remove('bg-blue-600', 'bg-green-600', 'bg-red-600');
+    switch (type) {
+        case 'success':
+            messageBox.classList.add('bg-green-600');
+            break;
+        case 'error':
+            messageBox.classList.add('bg-red-600');
+            break;
+        default:
+            messageBox.classList.add('bg-blue-600');
+    }
+    
+    setTimeout(() => {
+        messageBox.classList.add('hidden');
+    }, duration);
+}
+
+function gameOver(message: string): void {
+    const gameTime = Math.floor((Date.now() - state.gameStartTime) / 1000);
+    const finalMessage = `${message}\n\n게임 시간: ${Math.floor(gameTime / 60)}분 ${gameTime % 60}초`;
+    showMessage(finalMessage, 8000, 'error');
+    setTimeout(initGame, 8000);
+}
+
+function gameWin(): void {
+    if (state.timerInterval) clearInterval(state.timerInterval);
+    const gameTime = Math.floor((Date.now() - state.gameStartTime) / 1000);
+    const winMessage = `축하합니다! 당신은 2028 입시의 비밀을 모두 풀고, 꿈의 대학에 합격했습니다!\n\n완료 시간: ${Math.floor(gameTime / 60)}분 ${gameTime % 60}초\n남은 시간: ${timerEl.textContent}\n힌트 사용: ${state.hintsUsed}개`;
+    showMessage(winMessage, 12000, 'success');
+    setTimeout(initGame, 12000);
+}
+
+function updateInventory(): void {
+    inventoryEl.innerHTML = '<p class="text-gray-400 mb-2">인벤토리</p>';
+    
+    if (state.inventory.length === 0) {
+        const emptyEl = document.createElement('div');
+        emptyEl.className = 'text-gray-500 text-sm italic';
+        emptyEl.textContent = '아이템이 없습니다';
+        inventoryEl.appendChild(emptyEl);
+        return;
+    }
+    
+    state.inventory.forEach(item => {
+        const itemEl = document.createElement('div');
+        itemEl.id = `inv-${item.id}`;
+        itemEl.className = 'inventory-item bg-gray-700 p-2 rounded-lg border-2 border-gray-500 mb-1 hover:bg-gray-600 transition-colors cursor-pointer';
+        itemEl.innerHTML = `
+            <span class="text-sm font-medium">${item.name}</span>
+            ${item.description ? `<div class="text-xs text-gray-400 mt-1">${item.description}</div>` : ''}
+        `;
+        itemEl.addEventListener('click', () => selectInventoryItem(item));
+        inventoryEl.appendChild(itemEl);
+    });
+}
+
+function selectInventoryItem(item: InventoryItem): void {
+    state.selectedInventoryItem = item;
+    // Update UI to show selection
+    document.querySelectorAll('.inventory-item').forEach(el => {
+        el.classList.remove('border-yellow-500');
+        el.classList.add('border-gray-500');
+    });
+    
+    const selectedEl = document.getElementById(`inv-${item.id}`);
+    if (selectedEl) {
+        selectedEl.classList.remove('border-gray-500');
+        selectedEl.classList.add('border-yellow-500');
+    }
+    
+    showMessage(`'${item.name}' 선택됨`, 1500);
+}
+
+function addItemToInventory(item: InventoryItem): void {
+    if (!state.inventory.find(i => i.id === item.id)) {
+        state.inventory.push(item);
+        updateInventory();
+        showMessage(`'${item.name}'을(를) 획득했다!`, 2000, 'success');
+    }
+}
+
+// Enhanced modal functions
+function openModal(modal: HTMLElement): void {
+    modal.classList.add('active');
+    // Focus management for accessibility
+    const firstInput = modal.querySelector('input, button, select, textarea') as HTMLElement;
+    if (firstInput) {
+        setTimeout(() => firstInput.focus(), 100);
+    }
+}
+
+function closeModal(modal: HTMLElement): void {
+    modal.classList.remove('active');
+}
+
+function closeAllModals(): void {
+    document.querySelectorAll('.modal').forEach(m => m.classList.remove('active'));
+}
+
+// Enhanced hint system
+function showHint(puzzleType: keyof typeof analytics.puzzleAttempts): void {
+    state.hintsUsed++;
+    
+    const hints = {
+        timetable: "컴퓨터공학과에 필요한 수학적 사고력을 기를 수 있는 과목들을 생각해보세요.",
+        cabinet: "성적표의 숫자들을 자세히 살펴보세요. 특별한 의미가 있을 수 있습니다.",
+        document: "수능은 객관적 평가, 학생부는 주관적 성장 과정을 보여줍니다.",
+        door: "모든 문서에서 공통으로 강조되는 핵심 가치는 무엇일까요?"
+    };
+    
+    showMessage(`💡 힌트: ${hints[puzzleType]}`, 4000);
+}
+
+// --- Puzzle 1: Enhanced Timetable Logic ---
+function initTimetablePuzzle(): void {
+    selectedSubjects = [];
+    selectedSubjectNames = [];
+    subjectListEl.innerHTML = '';
+    
+    subjects.forEach(subject => {
+        const subjectEl = document.createElement('button');
+        const difficultyClass = subject.difficulty === 'hard' ? 'border-red-300' : 
+                               subject.difficulty === 'medium' ? 'border-yellow-300' : 'border-green-300';
+        
+        subjectEl.className = `subject-choice p-4 bg-gray-700 rounded-lg text-lg hover:bg-gray-600 transition-colors border-2 ${difficultyClass}`;
+        subjectEl.innerHTML = `
+            <div>${subject.name}</div>
+            <div class="text-xs text-gray-400 mt-1">${subject.difficulty === 'hard' ? '고급' : subject.difficulty === 'medium' ? '중급' : '기초'}</div>
+        `;
+        subjectEl.dataset.id = subject.id;
+        subjectEl.dataset.name = subject.name;
+        subjectEl.onclick = () => toggleSubjectSelection(subject.id, subject.name, subjectEl);
+        subjectListEl.appendChild(subjectEl);
+    });
+    
+    submitTimetableBtn.disabled = true;
+    state.puzzlesSolved.timetable = false;
+}
+
+function toggleSubjectSelection(subjectId: string, subjectName: string, el: HTMLElement): void {
+    const index = selectedSubjects.indexOf(subjectId);
+    if (index > -1) {
+        selectedSubjects.splice(index, 1);
+        selectedSubjectNames.splice(index, 1);
+        el.classList.remove('bg-yellow-500', 'text-gray-900');
+        el.classList.add('bg-gray-700');
+    } else {
+        if (selectedSubjects.length < 3) {
+            selectedSubjects.push(subjectId);
+            selectedSubjectNames.push(subjectName);
+            el.classList.add('bg-yellow-500', 'text-gray-900');
+            el.classList.remove('bg-gray-700');
+        } else {
+            showMessage("핵심 과목은 3개까지만 선택할 수 있습니다.", 2000, 'error');
+        }
+    }
+    submitTimetableBtn.disabled = selectedSubjects.length !== 3;
+}
+
+function solveTimetable(): void {
+    analytics.puzzleAttempts.timetable++;
+    const correctChoices = subjects.filter(s => s.correct).map(s => s.id);
+    const isCorrect = selectedSubjects.length === 3 && selectedSubjects.every(id => correctChoices.includes(id));
+
+    if (isCorrect) {
+        state.puzzlesSolved.timetable = true;
+        showMessage("완벽한 선택! 대학이 원하는 인재상에 부합하는군.", 3000, 'success');
+        addItemToInventory({ 
+            id: 'report_card', 
+            name: '성적표',
+            description: '캐비닛을 열 수 있는 성적이 적혀있다'
+        });
+        closeModal(timetableModal);
+        puzzleTablet.classList.remove('hidden');
+    } else {
+        showMessage("이런... 전공과 관련이 적거나, 너무 쉬운 과목만 선택했군. 다시 생각해봐.", 3000, 'error');
+        timetableModal.classList.add('shake');
+        setTimeout(() => timetableModal.classList.remove('shake'), 500);
+        
+        if (analytics.puzzleAttempts.timetable >= 3) {
+            setTimeout(() => showHint('timetable'), 1000);
+        }
+    }
+}
+
+// Enhanced AI counseling with better error handling and retry logic
+const puzzleTablet = getElement<HTMLElement>('puzzle-tablet');
+const counselingModal = getElement<HTMLElement>('modal-counseling');
+const closeCounselingModalBtn = getElement<HTMLElement>('close-counseling-modal');
+const counselingLoader = getElement<HTMLElement>('counseling-loader');
+const counselingResult = getElement<HTMLElement>('counseling-result');
+
+function initCounselingPuzzle(): void {
+    puzzleTablet.classList.add('hidden');
+    state.counselingDone = false;
+}
+
+async function getAIAdvice(retryCount = 0): Promise<void> {
+    const MAX_RETRIES = 3;
+    
+    if (state.counselingDone) {
+        showMessage("이미 AI 상담을 받았다.", 2000);
+        openModal(counselingModal);
+        return;
+    }
+
+    openModal(counselingModal);
+    counselingLoader.style.display = 'block';
+    counselingResult.textContent = '';
+
+    const prompt = `당신은 대한민국 최고의 대학 입학사정관입니다. 컴퓨터공학부 진학을 희망하는 한 고등학생이 핵심 과목으로 '${selectedSubjectNames.join(', ')}'을 선택했습니다. 
+
+이 훌륭한 과목 선택을 바탕으로, 학생의 프로필을 더욱 강화하기 위해 다음 사항들에 대해 구체적이고 실행 가능한 조언을 해주세요:
+
+1. 추가적인 학습 분야
+2. 관련 프로젝트나 활동
+3. 포트폴리오 구성 방법
+4. 입학사정관이 주목할 만한 특별한 경험
+
+학생에게 직접 말하듯, 친절하고 전문적인 톤으로 한국어로 작성해주세요. 응답은 300-500자 내외로 작성해주세요.`;
+    
+    try {
+        const model = ai.getGenerativeModel({ model: 'gemini-2.0-flash-exp' });
+        const result = await model.generateContent(prompt);
+        const response = await result.response;
+        const text = response.text();
+        
+        if (text && text.trim()) {
+            counselingResult.textContent = text;
+            state.counselingDone = true;
+            showMessage("AI 상담이 완료되었습니다!", 2000, 'success');
+        } else {
+            throw new GameError("AI 응답이 비어있습니다.", 'EMPTY_RESPONSE');
+        }
+
+    } catch (error) {
+        console.error("Gemini API Error:", error);
+        
+        if (retryCount < MAX_RETRIES) {
+            showMessage(`AI 상담 중 오류가 발생했습니다. 재시도 중... (${retryCount + 1}/${MAX_RETRIES})`, 2000);
+            setTimeout(() => getAIAdvice(retryCount + 1), 2000);
+            return;
+        }
+        
+        counselingResult.textContent = `AI 상담 서비스에 일시적인 문제가 발생했습니다. 
+
+대신 다음과 같은 조언을 드립니다:
+- 선택한 수학 과목들을 바탕으로 프로그래밍 프로젝트를 만들어보세요
+- 수학적 사고가 필요한 알고리즘 문제를 꾸준히 풀어보세요
+- 학교에서 수학과 과학 관련 동아리 활동에 참여해보세요
+- 개인 프로젝트를 GitHub에 올려 포트폴리오를 구성해보세요`;
+        
+        state.counselingDone = true;
+        showMessage("AI 상담 대신 기본 조언을 제공합니다.", 3000);
+    } finally {
+        counselingLoader.style.display = 'none';
+    }
+}
+
+// Enhanced cabinet puzzle with better UX
+const puzzleCabinet = getElement<HTMLElement>('puzzle-cabinet');
+const reportCardModal = getElement<HTMLElement>('modal-reportcard');
+const closeReportCardModalBtn = getElement<HTMLElement>('close-reportcard-modal');
+const cabinetInputs = [
+    getElement<HTMLInputElement>('cabinet-input-1'),
+    getElement<HTMLInputElement>('cabinet-input-2'),
+    getElement<HTMLInputElement>('cabinet-input-3'),
+    getElement<HTMLInputElement>('cabinet-input-4'),
+];
+const submitCabinetCodeBtn = getElement<HTMLElement>('submit-cabinet-code');
+const CABINET_CODE = "1928";
+
+function initCabinetPuzzle(): void {
+    cabinetInputs.forEach(input => {
+        input.value = '';
+        input.classList.remove('border-red-500', 'border-green-500');
+    });
+    state.puzzlesSolved.cabinet = false;
+}
+
+function solveCabinet(): void {
+    analytics.puzzleAttempts.cabinet++;
+    const enteredCode = cabinetInputs.map(input => input.value).join('');
+    
+    if (enteredCode === CABINET_CODE) {
+        state.puzzlesSolved.cabinet = true;
+        cabinetInputs.forEach(input => input.classList.add('border-green-500'));
+        showMessage("철컥! 캐비닛이 열렸다. 안에서 낡은 서류 뭉치를 발견했다.", 3000, 'success');
+        addItemToInventory({ 
+            id: 'document', 
+            name: '대학 인재상 문서',
+            description: '입학사정관의 평가 기준이 적혀있다'
+        });
+        setTimeout(() => closeModal(reportCardModal), 1500);
+    } else {
+        cabinetInputs.forEach(input => {
+            input.classList.add('border-red-500');
+            setTimeout(() => input.classList.remove('border-red-500'), 2000);
+        });
+        showMessage("비밀번호가 틀렸다. 성적표를 다시 자세히 보자.", 2000, 'error');
+        reportCardModal.classList.add('shake');
+        setTimeout(() => reportCardModal.classList.remove('shake'), 500);
+        
+        if (analytics.puzzleAttempts.cabinet >= 3) {
+            setTimeout(() => showHint('cabinet'), 1000);
+        }
+    }
+}
+
+// Enhanced input handling for cabinet
+cabinetInputs.forEach((input, index) => {
+    input.addEventListener('input', (e) => {
+        const target = e.target as HTMLInputElement;
+        if (target.value && index < cabinetInputs.length - 1) {
+            cabinetInputs[index + 1].focus();
+        }
+        // Auto-submit when all fields are filled
+        if (index === cabinetInputs.length - 1 && target.value) {
+            const allFilled = cabinetInputs.every(inp => inp.value);
+            if (allFilled) {
+                setTimeout(() => solveCabinet(), 500);
+            }
+        }
+    });
+    
+    input.addEventListener('keydown', (e) => {
+        if (e.key === 'Backspace' && !input.value && index > 0) {
+            cabinetInputs[index - 1].focus();
+        }
+        if (e.key === 'Enter') {
+            solveCabinet();
+        }
+    });
+});
+
+// Enhanced document puzzle elements and logic
+const documentModal = getElement<HTMLElement>('modal-document');
+const closeDocumentModalBtn = getElement<HTMLElement>('close-document-modal');
+const csatZone = getElement<HTMLElement>('csat-zone');
+const recordZone = getElement<HTMLElement>('record-zone');
+const evaluationItemsContainer = getElement<HTMLElement>('evaluation-items');
+const submitEvaluationBtn = getElement<HTMLElement>('submit-evaluation');
+
+const evaluationItems = [
+    { id: 'eval1', text: '기초 학업 역량', zone: 'csat' },
+    { id: 'eval2', text: '심화 물리 역량', zone: 'record' },
+    { id: 'eval3', text: '융합적 사고력 (통합사회/과학)', zone: 'csat' },
+    { id: 'eval4', text: '전공 적합성', zone: 'record' },
+    { id: 'eval5', text: '학업 서사(성장 과정)', zone: 'record' },
+];
+
+let draggedItem: HTMLElement | null = null;
+
+function initDocumentPuzzle(): void {
+    csatZone.innerHTML = '<p class="text-center text-gray-400 mb-4">수능 평가 항목</p>';
+    recordZone.innerHTML = '<p class="text-center text-gray-400 mb-4">학생부 평가 항목</p>';
+    evaluationItemsContainer.innerHTML = '<p class="text-center text-gray-400 mb-4">평가 항목들</p>';
+    
+    evaluationItems.forEach(item => {
+        const itemEl = document.createElement('div');
+        itemEl.id = item.id;
+        itemEl.textContent = item.text;
+        itemEl.dataset.zone = item.zone;
+        itemEl.className = 'p-3 bg-gray-700 rounded-lg cursor-pointer hover:bg-gray-600 transition-colors border-2 border-gray-600 mb-2';
+        itemEl.draggable = true;
+        evaluationItemsContainer.appendChild(itemEl);
+    });
+    
+    state.puzzlesSolved.document = false;
+}
+
+function solveDocument(): void {
+    analytics.puzzleAttempts.document++;
+    const csatItems = Array.from(csatZone.children).filter(child => child.id.startsWith('eval'));
+    const recordItems = Array.from(recordZone.children).filter(child => child.id.startsWith('eval'));
+
+    if (csatItems.length + recordItems.length !== evaluationItems.length) {
+        showMessage("모든 항목을 분류해야 한다.", 2000, 'error');
+        return;
+    }
+
+    const isCsatCorrect = csatItems.every(item => (item as HTMLElement).dataset.zone === 'csat');
+    const isRecordCorrect = recordItems.every(item => (item as HTMLElement).dataset.zone === 'record');
+
+    if (isCsatCorrect && isRecordCorrect) {
+        state.puzzlesSolved.document = true;
+        showMessage("정확한 분석이다! 문서 뒷면에서 희미한 글씨를 발견했다: 'AGENCY'", 4000, 'success');
+        addItemToInventory({ 
+            id: 'final_clue', 
+            name: '최종 단서',
+            description: 'AGENCY - 학생 주도성이 키워드다'
+        });
+        setTimeout(() => closeModal(documentModal), 2000);
+    } else {
+        showMessage("분류가 잘못되었다. 수능과 학생부의 역할을 다시 생각해보자.", 3000, 'error');
+        documentModal.classList.add('shake');
+        setTimeout(() => documentModal.classList.remove('shake'), 500);
+        
+        if (analytics.puzzleAttempts.document >= 3) {
+            setTimeout(() => showHint('document'), 1000);
+        }
+    }
+}
+
+// Enhanced drag and drop with visual feedback
+evaluationItemsContainer.addEventListener('dragstart', (e) => {
+    const target = e.target as HTMLElement;
+    if (target.draggable) {
+        draggedItem = target;
+        target.classList.add('opacity-50');
+        setTimeout(() => {
+            if (draggedItem) {
+                draggedItem.style.display = 'none';
+            }
+        }, 0);
+    }
+});
+
+evaluationItemsContainer.addEventListener('dragend', (e) => {
+    const target = e.target as HTMLElement;
+    target.classList.remove('opacity-50');
+    if (draggedItem) {
+        setTimeout(() => {
+            if (draggedItem) {
+                draggedItem.style.display = 'block';
+                draggedItem = null;
+            }
+        }, 0);
+    }
+});
+
+// Enhanced drop zones with visual feedback
+[csatZone, recordZone, evaluationItemsContainer].forEach(zone => {
+    zone.addEventListener('dragover', (e) => {
+        e.preventDefault();
+        zone.classList.add('bg-gray-600', 'border-yellow-400');
+    });
+    
+    zone.addEventListener('dragleave', (e) => {
+        // Only remove highlight if we're actually leaving the zone
+        if (!zone.contains(e.relatedTarget as Node)) {
+            zone.classList.remove('bg-gray-600', 'border-yellow-400');
+        }
+    });
+    
+    zone.addEventListener('drop', (e) => {
+        e.preventDefault();
+        zone.classList.remove('bg-gray-600', 'border-yellow-400');
+        if (draggedItem) {
+            zone.appendChild(draggedItem);
+            draggedItem.classList.remove('opacity-50');
+            draggedItem.style.display = 'block';
+            
+            // Visual feedback for successful drop
+            draggedItem.classList.add('animate-pulse');
+            setTimeout(() => {
+                if (draggedItem) {
+                    draggedItem.classList.remove('animate-pulse');
+                }
+            }, 1000);
+        }
+    });
+});
+
+// Final door puzzle with enhanced security
+const puzzleDoor = getElement<HTMLElement>('puzzle-door');
+const doorModal = getElement<HTMLElement>('modal-door');
+const closeDoorModalBtn = getElement<HTMLElement>('close-door-modal');
+const doorPasswordInput = getElement<HTMLInputElement>('door-password');
+const submitDoorPasswordBtn = getElement<HTMLElement>('submit-door-password');
+const DOOR_PASSWORD = "AGENCY"; // 학생 주도성(Student Agency)
+
+function initDoorPuzzle(): void {
+    doorPasswordInput.value = '';
+    doorPasswordInput.classList.remove('border-red-500', 'border-green-500');
+}
+
+function solveDoor(): void {
+    analytics.puzzleAttempts.door++;
+    const enteredPassword = doorPasswordInput.value.toUpperCase().trim();
+    
+    if (enteredPassword === DOOR_PASSWORD) {
+        doorPasswordInput.classList.add('border-green-500');
+        showMessage("문이 열렸다! 자유로운 미래가 기다리고 있다!", 3000, 'success');
+        setTimeout(() => gameWin(), 1500);
+    } else {
+        doorPasswordInput.classList.add('border-red-500');
+        setTimeout(() => doorPasswordInput.classList.remove('border-red-500'), 2000);
+        showMessage("문이 꿈쩍도 하지 않는다. 마지막 단어가 틀린 것 같다.", 2000, 'error');
+        doorModal.classList.add('shake');
+        setTimeout(() => doorModal.classList.remove('shake'), 500);
+        
+        if (analytics.puzzleAttempts.door >= 3) {
+            setTimeout(() => showHint('door'), 1000);
+        }
+    }
+}
+
+// Enhanced keyboard navigation
+doorPasswordInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+        solveDoor();
+    }
+});
+
+// Progress tracking system
+function getGameProgress(): number {
+    const completedPuzzles = Object.values(state.puzzlesSolved).filter(Boolean).length;
+    const totalPuzzles = Object.keys(state.puzzlesSolved).length;
+    const counselingBonus = state.counselingDone ? 0.5 : 0;
+    return Math.min(100, ((completedPuzzles + counselingBonus) / (totalPuzzles + 0.5)) * 100);
+}
+
+function updateProgressDisplay(): void {
+    const progressEl = document.getElementById('progress-bar');
+    if (progressEl) {
+        const progress = getGameProgress();
+        progressEl.style.width = `${progress}%`;
+        progressEl.textContent = `${Math.round(progress)}%`;
+    }
+}
+
+// Accessibility improvements
+function initAccessibility(): void {
+    // Add keyboard navigation
+    document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+            closeAllModals();
+        }
+        
+        // Help system
+        if (e.key === 'h' || e.key === 'H') {
+            showGameHelp();
+        }
+    });
+    
+    // Add ARIA labels where needed
+    puzzleDesk.setAttribute('aria-label', '시간표 퍼즐');
+    puzzleCabinet.setAttribute('aria-label', '캐비닛 퍼즐');
+    puzzleDoor.setAttribute('aria-label', '최종 문 퍼즐');
+    puzzleTablet.setAttribute('aria-label', 'AI 상담 태블릿');
+}
+
+function showGameHelp(): void {
+    const helpText = `
+🎮 게임 도움말:
+- ESC: 모달 닫기
+- H: 도움말 보기
+- 클릭하여 퍼즐과 상호작용
+- 인벤토리 아이템을 클릭하여 선택
+- 드래그 앤 드롭으로 문서 분류
+- 힌트는 3번 시도 후 자동으로 제공됩니다
+    `;
+    showMessage(helpText, 6000);
+}
+
+// Enhanced event listeners with better error handling
+const startGameBtn = getElement<HTMLElement>('start-game-button');
+const restartBtn = getElement<HTMLElement>('restart-button');
+
+// Game control event listeners
+startGameBtn.addEventListener('click', () => {
+    try {
+        startGame();
+    } catch (error) {
+        console.error('Error starting game:', error);
+        showMessage('게임 시작 중 오류가 발생했습니다.', 3000, 'error');
+    }
+});
+
+restartBtn.addEventListener('click', () => {
+    try {
+        if (confirm('정말로 게임을 다시 시작하시겠습니까?')) {
+            initGame();
+        }
+    } catch (error) {
+        console.error('Error restarting game:', error);
+        showMessage('게임 재시작 중 오류가 발생했습니다.', 3000, 'error');
+    }
+});
+
+// Puzzle interaction event listeners
+puzzleDesk.addEventListener('click', () => {
+    try {
+        if (!state.puzzlesSolved.timetable) {
+            openModal(timetableModal);
+        } else {
+            showMessage("이미 시간표는 완성했다. 이제 성적표를 확인하거나 태블릿에서 조언을 확인하자.", 2000);
+        }
+    } catch (error) {
+        console.error('Error with desk puzzle:', error);
+        showMessage('책상 퍼즐에서 오류가 발생했습니다.', 2000, 'error');
+    }
+});
+
+closeTimetableModalBtn.addEventListener('click', () => closeModal(timetableModal));
+submitTimetableBtn.addEventListener('click', solveTimetable);
+
+puzzleTablet.addEventListener('click', (e) => {
+    e.stopPropagation();
+    try {
+        getAIAdvice();
+    } catch (error) {
+        console.error('Error with AI advice:', error);
+        showMessage('AI 상담 중 오류가 발생했습니다.', 2000, 'error');
+    }
+});
+
+closeCounselingModalBtn.addEventListener('click', () => closeModal(counselingModal));
+
+puzzleCabinet.addEventListener('click', () => {
+    try {
+        if (state.puzzlesSolved.cabinet && state.puzzlesSolved.document) {
+            showMessage("캐비닛에서는 더 이상 찾을 것이 없다.", 2000);
+        } else if (state.puzzlesSolved.cabinet) {
+            openModal(documentModal);
+        } else if (state.inventory.find(i => i.id === 'report_card')) {
+            openModal(reportCardModal);
+        } else {
+            showMessage("캐비닛은 잠겨있다. 먼저 책상부터 살펴보자.", 2000);
+        }
+    } catch (error) {
+        console.error('Error with cabinet puzzle:', error);
+        showMessage('캐비닛 퍼즐에서 오류가 발생했습니다.', 2000, 'error');
+    }
+});
+
+closeReportCardModalBtn.addEventListener('click', () => closeModal(reportCardModal));
+submitCabinetCodeBtn.addEventListener('click', solveCabinet);
+closeDocumentModalBtn.addEventListener('click', () => closeModal(documentModal));
+submitEvaluationBtn.addEventListener('click', solveDocument);
+
+puzzleDoor.addEventListener('click', () => {
+    try {
+        if (!state.inventory.find(i => i.id === 'final_clue')) {
+            showMessage("모든 수수께끼를 풀어야만 탈출할 수 있다.", 2000);
+        } else {
+            openModal(doorModal);
+        }
+    } catch (error) {
+        console.error('Error with door puzzle:', error);
+        showMessage('문 퍼즐에서 오류가 발생했습니다.', 2000, 'error');
+    }
+});
+
+closeDoorModalBtn.addEventListener('click', () => closeModal(doorModal));
+submitDoorPasswordBtn.addEventListener('click', solveDoor);
+
+// Auto-save functionality
+function saveGameState(): void {
+    try {
+        const saveData = {
+            timer: state.timer,
+            currentScreen: state.currentScreen,
+            inventory: state.inventory,
+            puzzlesSolved: state.puzzlesSolved,
+            counselingDone: state.counselingDone,
+            gameStartTime: state.gameStartTime,
+            hintsUsed: state.hintsUsed,
+            selectedSubjects,
+            selectedSubjectNames,
+            analytics
+        };
+        localStorage.setItem('escapeRoomSave', JSON.stringify(saveData));
+    } catch (error) {
+        console.warn('Could not save game state:', error);
+    }
+}
+
+function loadGameState(): boolean {
+    try {
+        const savedData = localStorage.getItem('escapeRoomSave');
+        if (!savedData) return false;
+        
+        const saveData = JSON.parse(savedData);
+        
+        // Only load if the save is recent (within 24 hours)
+        const saveAge = Date.now() - saveData.gameStartTime;
+        if (saveAge > 24 * 60 * 60 * 1000) {
+            localStorage.removeItem('escapeRoomSave');
+            return false;
+        }
+        
+        state.timer = saveData.timer;
+        state.currentScreen = saveData.currentScreen;
+        state.inventory = saveData.inventory || [];
+        state.puzzlesSolved = saveData.puzzlesSolved || { timetable: false, cabinet: false, document: false };
+        state.counselingDone = saveData.counselingDone || false;
+        state.gameStartTime = saveData.gameStartTime || Date.now();
+        state.hintsUsed = saveData.hintsUsed || 0;
+        selectedSubjects = saveData.selectedSubjects || [];
+        selectedSubjectNames = saveData.selectedSubjectNames || [];
+        Object.assign(analytics, saveData.analytics || {});
+        
+        return true;
+    } catch (error) {
+        console.warn('Could not load game state:', error);
+        localStorage.removeItem('escapeRoomSave');
+        return false;
+    }
+}
+
+// Auto-save every 30 seconds during gameplay
+setInterval(() => {
+    if (state.currentScreen > 0 && state.timer > 0) {
+        saveGameState();
+    }
+}, 30000);
+
+// Performance monitoring
+const performance = {
+    startTime: Date.now(),
+    frameCount: 0,
+    lastFrameTime: Date.now(),
+    
+    update() {
+        this.frameCount++;
+        const now = Date.now();
+        if (now - this.lastFrameTime > 1000) {
+            // Log performance every second if needed
+            this.lastFrameTime = now;
+        }
+    }
+};
+
+// Initialize game with enhanced error handling
+function initializeGame(): void {
+    try {
+        // Check for saved game
+        const hasValidSave = loadGameState();
+        if (hasValidSave && confirm('이전 게임을 계속하시겠습니까?')) {
+            // Resume game
+            updateTimer();
+            updateInventory();
+            changeScreen(state.currentScreen);
+            if (state.timer > 0 && state.currentScreen > 0) {
+                startTimer();
+            }
+            showMessage('이전 게임을 불러왔습니다!', 2000, 'success');
+        } else {
+            // Start fresh
+            initGame();
+        }
+        
+        // Initialize accessibility features
+        initAccessibility();
+        
+        console.log('Escape Room Game initialized successfully');
+        
+    } catch (error) {
+        console.error('Critical error during game initialization:', error);
+        showMessage('게임 초기화 중 심각한 오류가 발생했습니다. 페이지를 새로고침 해주세요.', 5000, 'error');
+    }
+}
+
+// Enhanced error boundary
+window.addEventListener('error', (event) => {
+    console.error('Global error caught:', event.error);
+    showMessage('예상치 못한 오류가 발생했습니다. 게임이 자동으로 복구됩니다.', 3000, 'error');
+    
+    // Try to recover gracefully
+    setTimeout(() => {
+        try {
+            initGame();
+        } catch (recoveryError) {
+            console.error('Recovery failed:', recoveryError);
+            showMessage('복구에 실패했습니다. 페이지를 새로고침 해주세요.', 5000, 'error');
+        }
+    }, 2000);
+});
+
+// Initialize when DOM is loaded
+if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', initializeGame);
+} else {
+    initializeGame();
+}
+
+// Cleanup on page unload
+window.addEventListener('beforeunload', () => {
+    if (state.currentScreen > 0 && state.timer > 0) {
+        saveGameState();
+    }
+    if (state.timerInterval) {
+        clearInterval(state.timerInterval);
+    }
+});
+
+// Export for debugging in development
+if (process.env.NODE_ENV === 'development') {
+    (window as any).gameDebug = {
+        state,
+        analytics,
+        forceWin: gameWin,
+        addTime: (seconds: number) => { state.timer += seconds; updateTimer(); },
+        solveAllPuzzles: () => {
+            state.puzzlesSolved = { timetable: true, cabinet: true, document: true };
+            state.counselingDone = true;
+            addItemToInventory({ id: 'final_clue', name: '최종 단서', description: 'DEBUG: 모든 퍼즐 해결됨' });
+            showMessage('DEBUG: 모든 퍼즐이 해결되었습니다!', 2000, 'success');
+        }
+    };
+}
